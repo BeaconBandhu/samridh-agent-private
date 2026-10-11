@@ -1,0 +1,10 @@
+# Samridh
+
+An autonomous job-hunting and outreach agent. It discovers roles (job boards, ATS boards, YC / Hacker News hiring posts), filters and ranks them, fills application forms with Playwright, emails founders/hiring managers from your own template, verifies addresses, and tracks replies, rejections and bounces in a local dashboard.
+
+## Setup
+1. `python -m venv .venv && .venv\Scripts\pip install -r requirements.txt && playwright install chromium`
+2. Copy `.env.example` to `.env` and `profile.example.yaml` to `profile.yaml`; fill in your own details. Put your resume PDFs in `data/`.
+3. `python -m jobagent daemon` (loops) and `python -m jobagent serve` (dashboard).
+
+Nothing personal ships with this repo: credentials, resumes, the database and contact lists live in git-ignored local files. The agent only answers from your profile and resume and never invents facts.
