@@ -54,6 +54,11 @@ def resume_text(pdf: Path | None = None) -> str:
 
 
 # ------------------------------------------------------------------ reading the skills block
+def _bold(font: str) -> bool:
+    f = font.upper()
+    return "CMB" in f or "BOLD" in f
+
+
 def _items(text: str) -> list[str]:
     """Split 'A, B (C, D), E' into top-level items, keeping parenthesised groups together."""
     out, depth, cur = [], 0, ""
@@ -85,14 +90,14 @@ def read_skills(pdf: Path | None = None) -> dict:
                               "size": l["spans"][0]["size"], "origin": l["spans"][0]["origin"], "color": l["spans"][0]["color"]})
     lines.sort(key=lambda x: (round(x["bbox"][1]), x["bbox"][0]))
     start = next(l for l in lines if l["text"].strip().upper() == "TECHNICAL SKILLS")
-    nxt = next(l for l in lines if l["bbox"][1] > start["bbox"][3] and "CMBX1" in l["font"] and l["bbox"][0] < 40)  # next section heading
+    nxt = next(l for l in lines if l["bbox"][1] > start["bbox"][3] and _bold(l["font"]) and l["size"] >= 9.8 and l["bbox"][0] < 40)  # next section heading
     block = [l for l in lines if start["bbox"][3] < l["bbox"][1] < nxt["bbox"][1] - 1]
-    labels = [l for l in block if "CMBX" in l["font"] and l["bbox"][0] < 110]
+    labels = [l for l in block if _bold(l["font"]) and l["size"] < 9.8 and l["bbox"][0] < 60]
     rows = []
     for i, lab in enumerate(labels):
         top = lab["bbox"][1] - 1.5
         bot = labels[i + 1]["bbox"][1] - 1.5 if i + 1 < len(labels) else nxt["bbox"][1] - 1
-        content = [l for l in block if l["bbox"][0] >= 110 and top <= l["bbox"][1] < bot]
+        content = [l for l in block if l["bbox"][0] >= 90 and top <= l["bbox"][1] < bot]
         # re-join LaTeX line-end hyphenation ("Hallucina-" + "tion"): keep the hyphen only if the hyphenated form is in the resume text
         text = ""
         for c in content:

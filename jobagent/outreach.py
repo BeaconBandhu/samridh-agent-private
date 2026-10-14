@@ -19,7 +19,7 @@ import time
 from datetime import datetime, timedelta
 from email.message import EmailMessage
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import urljoin, urlparse
 
 import httpx
 from bs4 import BeautifulSoup
@@ -260,8 +260,12 @@ def pattern_from_pairs(pairs: list[tuple[str, str, str]]) -> str | None:
 def from_site(domain: str, known: list[dict], known_pattern: str | None = None) -> tuple[list[dict], str | None]:
     """Named leaders + published addresses from the company's own pages; emails only where evidence supports them."""
     base = f"https://{domain}"
-    texts, found_mails = [], set()
-    for path in ("", "/team", "/about", "/about-us", "/company", "/people", "/leadership", "/contact", "/careers"):
+    texts, found_mails, extra_pages = [], set(), []
+    paths = ["", "/team", "/about", "/about-us", "/company", "/people", "/leadership", "/contact", "/careers", "/founders", "/our-team",
+             "/story", "/our-story", "/who-we-are", "/company/team", "/about/team", "/about-us/team", "/meet-the-team", "/the-team"]
+    for path in paths:
+        if path == "/story" and sum(len(t) for t in texts) > 6000:
+            break  # enough text already; the rest are long shots
         for root in (base, f"https://www.{domain}"):
             try:
                 r = httpx.get(root + path, headers=UA, timeout=12, follow_redirects=True)
@@ -272,7 +276,22 @@ def from_site(domain: str, known: list[dict], known_pattern: str | None = None) 
             soup = BeautifulSoup(r.text, "html.parser")
             found_mails |= {m.lower() for m in re.findall(rf"[\w.+-]+@{re.escape(domain)}", r.text, re.I)}
             texts.append(re.sub(r"\s+", " ", soup.get_text(" "))[:4000])
+            if path == "":  # links on the homepage that lead to a team / about page (any path name)
+                for a in soup.select("a[href]"):
+                    label = a.get_text(" ", strip=True).lower()
+                    href = urljoin(str(r.url), a["href"]).split("#")[0]
+                    if (len(label) < 30 and re.search(r"^(team|our team|about|about us|company|founders|people|leadership|meet the team|who we are|our story|story)$", label)
+                            and domain in urlparse(href).netloc and href not in extra_pages):
+                        extra_pages.append(href)
             break
+    for href in extra_pages[:4]:
+        try:
+            rr = httpx.get(href, headers=UA, timeout=12, follow_redirects=True)
+            if rr.status_code == 200:
+                found_mails |= {m.lower() for m in re.findall(rf"[\w.+-]+@{re.escape(domain)}", rr.text, re.I)}
+                texts.append(re.sub(r"\s+", " ", BeautifulSoup(rr.text, "html.parser").get_text(" "))[:4000])
+        except Exception:
+            continue
     if sum(len(t) for t in texts) < 800:  # JavaScript-built site: render the team page in a browser
         for path in ("/team", "/about", ""):
             _, txt = _rendered(base + path)
@@ -315,6 +334,32 @@ def from_site(domain: str, known: list[dict], known_pattern: str | None = None) 
     return out, pattern
 
 
+def from_search(company: str, domain: str) -> list[dict]:
+    """Founders named in web-search results (LinkedIn titles, news, directories). Only people whose result text names this company or its domain."""
+    try:
+        r = httpx.post("https://html.duckduckgo.com/html/", data={"q": f'"{company}" {domain} founder OR CEO OR co-founder'}, headers=UA, timeout=25)
+        soup = BeautifulSoup(r.text, "html.parser")
+    except Exception:
+        return []
+    key = re.compile(r"(?<![a-z0-9])" + re.escape(company.lower()) + r"(?![a-z0-9])")
+    hits = []
+    for a, sn in zip(soup.select("a.result__a"), soup.select(".result__snippet")):
+        t = (a.get_text(" ", strip=True) + " | " + sn.get_text(" ", strip=True))
+        if key.search(t.lower()) or domain in t.lower():
+            hits.append(t[:300])
+    if not hits:
+        return []
+    try:
+        raw = chat(f"Search results about the company '{company}' (website {domain}). Extract named people who are founders, co-founders, CEO or CTO of THAT company. "
+                   'Reply JSON {"people":[{"name":"First Last","title":"..."}]}. Only people the text clearly ties to this company; if a result is about a different '
+                   "company or person with a similar name, ignore it. Never invent anyone.", "\n".join(hits), json_mode=True)
+        people = [p for p in json.loads(raw).get("people", []) if len(p.get("name", "").split()) >= 2 and role_rank(p.get("title", "")) < 99]
+    except Exception:
+        return []
+    return [{"name": p["name"], "first_name": _split(p["name"])[0], "title": p["title"], "email": "", "source": "web search", "confidence": "none",
+             "rank": role_rank(p["title"])} for p in people[:2]]
+
+
 def hunter_find(domain: str, first: str, last: str) -> str | None:
     """Hunter's per-person email-finder. Costs a credit each, so it is OFF unless OUTREACH_HUNTER_FINDER=1."""
     key = env("HUNTER_API_KEY")
@@ -336,6 +381,13 @@ def find_contacts(company: str, display: str, domain: str, job: dict, c=None) ->
     cands = from_job_ad(job, domain)
     site, pattern = from_site(domain, [x for x in cands if x["email"]], saved_pattern)
     cands += site
+    for f in job.get("_founders") or []:  # founders listed in a directory (e.g. a16z Speedrun): named, titled, no address yet
+        nm = (f.get("name") or "").strip()
+        if len(nm.split()) >= 2 and not any(x["name"].lower() == nm.lower() for x in cands):
+            cands.append({"name": nm, "first_name": _split(nm)[0], "title": f.get("title") or "Founder", "email": "", "source": "directory",
+                          "confidence": "none", "rank": role_rank(f.get("title") or "Founder")})
+    if not [x for x in cands if x["first_name"]]:  # nobody named on the site: ask the web (search snippets that clearly name this company)
+        cands += from_search(display or company, domain)
     pattern = pattern or saved_pattern
     unresolved = [x for x in cands if not x["email"] and x["first_name"]]
     if unresolved and not pattern and env("HUNTER_API_KEY") and not (row and row["hunter_searched_at"]):
@@ -682,13 +734,112 @@ def send_manual(ids: list[int]) -> None:
             time.sleep(random.uniform(15, 35))
 
 
+# ------------------------------------------------------------------ follow-ups
+DEFAULT_FOLLOWUP = ("I wanted to follow up on my earlier note about the AI engineering role at {company}. I'm still very interested and would be glad to "
+                    "share more about my work or jump on a short call whenever it suits you.")
+
+
+def _ensure_followups(c) -> None:
+    c.execute("CREATE TABLE IF NOT EXISTS followups(id INTEGER PRIMARY KEY AUTOINCREMENT, outreach_id INTEGER, sent_at TEXT, subject TEXT, body TEXT, "
+              "status TEXT, note TEXT)")
+    c.commit()
+
+
+def followups_today(c) -> int:
+    _ensure_followups(c)
+    return c.execute("SELECT COUNT(*) FROM followups WHERE status='sent' AND date(sent_at)=date('now')").fetchone()[0]
+
+
+def followup_candidates(c, days: int = 5) -> list[dict]:
+    """Emails that went out at least `days` days ago, got no reply, and have not been followed up within the last `days` days."""
+    _ensure_followups(c)
+    rows = c.execute(
+        "SELECT o.*, (SELECT COUNT(*) FROM followups f WHERE f.outreach_id=o.id AND f.status='sent') AS fcount, "
+        "(SELECT MAX(f.sent_at) FROM followups f WHERE f.outreach_id=o.id AND f.status='sent') AS flast "
+        "FROM outreach o WHERE o.status='sent' AND o.sent_at <= datetime('now', ?) "
+        "AND o.company NOT IN (SELECT company FROM outreach WHERE status='replied') "
+        "ORDER BY o.sent_at", (f"-{int(days)} days",)).fetchall()
+    out = []
+    for r in rows:
+        if r["flast"] and r["flast"] > (datetime.utcnow() - timedelta(days=int(days))).strftime("%Y-%m-%d %H:%M:%S"):
+            continue
+        out.append(dict(r))
+    return out
+
+
+def superimpose(message: str, first_name: str, company: str) -> str:
+    """Lay your typed message over one recipient: {first_name} / {company} are filled in; a greeting, a mention of the company and a sign-off
+    are added only where your text has none. Empty message = the built-in follow-up."""
+    msg = (message or "").strip() or DEFAULT_FOLLOWUP
+    msg = msg.replace("{first_name}", first_name or "").replace("{company}", company)
+    if not re.match(r"(?i)\s*(hey|hi|hello|dear|good (morning|afternoon|evening))\b", msg):
+        msg = (f"Hey {first_name}," if first_name else "Hello,") + "\n\n" + msg
+    if company.lower() not in msg.lower():  # make sure the reader knows which note this follows
+        head, _, rest = msg.partition("\n\n")
+        msg = f"{head}\n\nFollowing up on my earlier note about the AI engineering role at {company}.\n\n{rest}".rstrip()
+    name = profile()["name"]
+    if name.lower() not in msg.lower()[-200:]:
+        msg += f"\n\nBest,\n{name}"
+    return msg
+
+
+def _smtp_deliver(msg) -> None:
+    port = int(env("SMTP_PORT", "465"))
+    if port == 465:
+        with smtplib.SMTP_SSL(env("SMTP_HOST"), port, context=ssl.create_default_context(), timeout=30) as s:
+            s.login(env("SMTP_USER"), env("SMTP_PASSWORD")); s.send_message(msg)
+    else:
+        with smtplib.SMTP(env("SMTP_HOST"), port, timeout=30) as s:
+            s.starttls(context=ssl.create_default_context()); s.login(env("SMTP_USER"), env("SMTP_PASSWORD")); s.send_message(msg)
+
+
+def send_followup(c, oid: int, message: str, attach: bool = False) -> tuple[bool, str]:
+    _ensure_followups(c)
+    r = c.execute("SELECT * FROM outreach WHERE id=?", (oid,)).fetchone()
+    if not r or r["status"] != "sent":
+        return False, "not a sent email"
+    if not smtp_ready():
+        return False, "SMTP not configured"
+    cap = int(env("OUTREACH_MAX_PER_DAY", "15"))
+    if sent_today(c) + followups_today(c) >= cap:
+        return False, f"daily cap of {cap} reached (new emails + follow-ups), protects your Gmail account"
+    subject = r["subject"] if r["subject"].lower().startswith("re:") else "Re: " + r["subject"]
+    body = superimpose(message, r["first_name"] or "", r["display_company"] or r["company"])
+    em = EmailMessage()
+    em["To"], em["From"], em["Subject"] = r["email"], env("SMTP_FROM") or profile()["email"], subject
+    em.set_content(body)
+    if attach and (pdf := resume_pdf()):
+        em.add_attachment(pdf.read_bytes(), maintype="application", subtype="pdf", filename=pdf.name)
+    try:
+        _smtp_deliver(em)
+    except Exception as e:
+        c.execute("INSERT INTO followups(outreach_id, sent_at, subject, body, status, note) VALUES(?,datetime('now'),?,?,?,?)",
+                  (oid, subject, body, "failed", f"{type(e).__name__}: {str(e)[:150]}"))
+        c.commit()
+        return False, f"SMTP error: {type(e).__name__}: {str(e)[:120]}"
+    c.execute("INSERT INTO followups(outreach_id, sent_at, subject, body, status, note) VALUES(?,datetime('now'),?,?,?,?)", (oid, subject, body, "sent", ""))
+    c.commit()
+    return True, "sent"
+
+
+def send_followups(ids: list[int], message: str, attach: bool = False) -> None:
+    """Background: one follow-up after another with a pause, stopping at the daily cap."""
+    c = db.conn()
+    for k, oid in enumerate(ids):
+        ok, why = send_followup(c, oid, message, attach)
+        if not ok and "cap" in why:
+            break
+        if k < len(ids) - 1:
+            time.sleep(random.uniform(20, 45))
+
+
 def check_replies(c) -> dict:
     """Mark contacts who wrote back (or whose address bounced) by reading your Gmail over IMAP."""
     if not smtp_ready():
         return {"checked": 0, "note": "needs SMTP_USER / SMTP_PASSWORD"}
     replied = bounced = 0
     try:
-        m = imaplib.IMAP4_SSL("imap.gmail.com")
+        m = imaplib.IMAP4_SSL("imap.gmail.com", timeout=60)
         m.login(env("SMTP_USER"), env("SMTP_PASSWORD"))
         m.select('"[Gmail]/All Mail"', readonly=True)
         for r in c.execute("SELECT id, email, sent_at FROM outreach WHERE status='sent'").fetchall():

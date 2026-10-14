@@ -550,6 +550,14 @@ def run(job: dict, submit: bool) -> Result:
             if throttled:
                 page.screenshot(path=str(shot))
                 return Result("needs_input", "site is rate-limiting us (429 too many requests) - will work on a later retry", screenshot=str(shot))
+            if (bot_wall or (_has_captcha(page) and not _form_showing(page))) and not assist:  # try the solver service before giving up
+                from . import captchasolve
+                if captchasolve.enabled() and captchasolve.solve(page):
+                    page.wait_for_timeout(5000)
+                    try:
+                        bot_wall = re.search(r"just a moment|attention required|verify you are human|checking your browser|ddos protection", page.title() + " " + page.inner_text("body")[:400], re.I)
+                    except Exception:
+                        pass
             if bot_wall and not assist:
                 page.screenshot(path=str(shot))
                 return Result("needs_input", "CAPTCHA / bot check (Cloudflare) - apply manually from the link", screenshot=str(shot))
@@ -730,6 +738,19 @@ def run(job: dict, submit: bool) -> Result:
                 return detect_submission(body, invalid, pending_q)
 
             ok, evidence = verdict()
+            if not ok and not assist:  # a CAPTCHA blocked the submit: solve it through the solver service, then submit again
+                from . import captchasolve
+                if captchasolve.enabled():
+                    for _ in range(2):
+                        if not captchasolve.solve(page):
+                            break
+                        qa.append(("captcha", "solved by solver service", "auto"))
+                        page.wait_for_timeout(1500)
+                        _click_submit(page, sub)
+                        page.wait_for_timeout(5000)
+                        ok, evidence = verdict()
+                        if ok:
+                            break
             if assist and not ok:  # a human step (CAPTCHA) is probably showing: wait for YOU to complete it in the window
                 print(">>> Solve the CAPTCHA / press Submit in the browser window. Waiting up to 10 minutes...", flush=True)
                 end = time.time() + 600

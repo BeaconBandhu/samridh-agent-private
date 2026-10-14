@@ -115,7 +115,7 @@ def scan(days: int = 45, limit: int = 400) -> dict:
     since = (datetime.now() - timedelta(days=days)).strftime("%d-%b-%Y")
     new = {"rejection": 0, "interview": 0, "reply": 0, "auto_ack": 0, "bounce": 0}
     try:
-        m = imaplib.IMAP4_SSL("imap.gmail.com")
+        m = imaplib.IMAP4_SSL("imap.gmail.com", timeout=60)
         m.login(env("SMTP_USER"), env("SMTP_PASSWORD"))
         m.select("INBOX", readonly=True)
         typ, d = m.search(None, f"(SINCE {since})")
@@ -171,7 +171,7 @@ def scan_bounces(days: int = 14) -> dict:
     since = (datetime.now() - timedelta(days=days)).strftime("%d-%b-%Y")
     marked, seen = 0, 0
     try:
-        m = imaplib.IMAP4_SSL("imap.gmail.com")
+        m = imaplib.IMAP4_SSL("imap.gmail.com", timeout=60)
         m.login(env("SMTP_USER"), env("SMTP_PASSWORD"))
         for box in ("[Gmail]/Spam", "INBOX"):
             m.select(f'"{box}"', readonly=True)

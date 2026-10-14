@@ -197,6 +197,16 @@ class H(BaseHTTPRequestHandler):
             return self._send(200, json.dumps([dict(r) for r in rows]).encode(), "application/json")
         if self.path == "/outreach":
             return self._send(200, OUTREACH_PAGE.encode(), "text/html; charset=utf-8")
+        if self.path.split("?")[0] == "/api/followups":
+            from urllib.parse import parse_qs, urlparse
+            from . import outreach
+            days = max(0, int((parse_qs(urlparse(self.path).query).get("days") or ["5"])[0]))
+            c = db.conn()
+            rows = [{k: r[k] for k in ("id", "company", "display_company", "name", "first_name", "title", "email", "subject", "sent_at", "fcount", "flast")}
+                    for r in outreach.followup_candidates(c, days)]
+            cap = int(__import__("os").environ.get("OUTREACH_MAX_PER_DAY", "15"))
+            meta = {"smtp": outreach.smtp_ready(), "cap": cap, "used": outreach.sent_today(c) + outreach.followups_today(c), "default": outreach.DEFAULT_FOLLOWUP}
+            return self._send(200, json.dumps({"meta": meta, "rows": rows}).encode(), "application/json")
         if self.path == "/api/outreach":
             from . import outreach
             c = db.conn()
@@ -266,6 +276,24 @@ class H(BaseHTTPRequestHandler):
             except Exception as e:
                 return self._send(500, f"{type(e).__name__}: {e}".encode(), "text/plain")
             return self._send(200, b'{"ok":true}', "application/json")
+        if self.path == "/api/followups/send":  # follow-ups: your message laid over each selected recipient
+            from . import outreach
+            c = db.conn()
+            ids = [int(x) for x in d.get("ids", []) if str(x).isdigit()]
+            if not ids:
+                return self._send(400, json.dumps({"ok": False, "message": "Select at least one email."}).encode(), "application/json")
+            if not outreach.smtp_ready():
+                return self._send(400, json.dumps({"ok": False, "message": "Sending is off (no Gmail password in .env)."}).encode(), "application/json")
+            cap = int(__import__("os").environ.get("OUTREACH_MAX_PER_DAY", "15"))
+            room = max(0, cap - outreach.sent_today(c) - outreach.followups_today(c))
+            note = f"Sending {min(len(ids), room)} follow-up(s), 20-45 seconds apart."
+            if len(ids) > room:
+                note = f"Daily cap of {cap} leaves room for {room}: sending those, the rest can go tomorrow."
+            threading.Thread(target=outreach.send_followups, args=(ids[:room], d.get("message", ""), bool(d.get("attach"))), daemon=True).start()
+            return self._send(200, json.dumps({"ok": True, "note": note, "queued": min(len(ids), room)}).encode(), "application/json")
+        if self.path == "/api/followups/preview":
+            from . import outreach
+            return self._send(200, json.dumps({"text": outreach.superimpose(d.get("message", ""), d.get("first_name", ""), d.get("company", "Acme"))}).encode(), "application/json")
         if self.path == "/api/outreach/add":  # people typed into the Outreach page
             from . import outreach
             entries = outreach.parse_entries(d.get("text", ""))

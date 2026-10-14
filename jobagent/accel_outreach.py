@@ -14,7 +14,7 @@ from urllib.parse import urlparse
 import httpx
 from bs4 import BeautifulSoup
 
-from . import db, emailverify, outreach, yc_outreach
+from . import db, emailverify, outreach, yc_careers, yc_outreach
 from .config import DATA, env
 from .filters import AI_TERMS
 from .resolve import _registrable
@@ -62,13 +62,90 @@ def portfolio(accel: str, url: str) -> list[dict]:
     return out
 
 
+def _cached(name: str, build) -> list[dict]:
+    CACHE.mkdir(exist_ok=True)
+    f = CACHE / f"{name}.json"
+    if f.exists() and datetime.fromtimestamp(f.stat().st_mtime) > datetime.now() - timedelta(days=3):
+        return json.loads(f.read_text(encoding="utf-8"))
+    try:
+        out = build()
+    except Exception as e:
+        log.info("%s portfolio fetch failed: %s", name, e)
+        return json.loads(f.read_text(encoding="utf-8")) if f.exists() else []
+    if out:
+        f.write_text(json.dumps(out), encoding="utf-8")
+    return out
+
+
+def _speedrun() -> list[dict]:
+    """a16z Speedrun companies (newest cohort first): the list page's embedded data, then each company page for its website."""
+    r = httpx.get("https://speedrun.a16z.com/companies", headers=UA, timeout=40, follow_redirects=True)
+    data = json.loads(re.search(r'<script id="__NEXT_DATA__"[^>]*>(.*?)</script>', r.text, re.S).group(1))
+    build = data["buildId"]
+    rows = sorted(data["props"]["pageProps"]["companies"]["results"], key=lambda c: c.get("cohort") or "", reverse=True)
+    out = []
+    for c in rows:
+        try:
+            d = httpx.get(f"https://speedrun.a16z.com/_next/data/{build}/companies/{c['slug']}.json", headers=UA, timeout=30).json()["pageProps"]["company"]
+            host = urlparse(d.get("website_url") or "").netloc.lower().removeprefix("www.")
+            founders = [{"name": f"{f.get('first_name', '')} {f.get('last_name', '')}".strip(), "title": f.get("title") or "Founder"} for f in d.get("founder_set", [])]
+        except Exception:
+            continue
+        if host and not SKIP_HOST.search(host):
+            out.append({"accel": "a16z-speedrun", "name": c["name"][:60], "domain": _registrable(host), "founders": founders})
+        time.sleep(0.3)
+    return out
+
+
+def _a16z() -> list[dict]:
+    """a16z portfolio (the page carries the whole list in one data attribute): active, non-exited companies funded since 2022, newest first."""
+    t = httpx.get("https://a16z.com/portfolio/", headers=UA, timeout=90, follow_redirects=True).text
+    el = BeautifulSoup(t, "html.parser").select_one("[data-companies]")
+    out = []
+    for it in json.loads(el["data-companies"]):
+        host = urlparse(it.get("external_url") or it.get("url") or "").netloc.lower().removeprefix("www.")
+        funded = (it.get("initial_a16z_date_funded") or "")[:10]
+        if not host or SKIP_HOST.search(host) or it.get("status") == "Exits" or not it.get("name") or funded < "2022-01-01":
+            continue
+        out.append({"accel": "a16z", "name": it["name"][:60], "domain": _registrable(host), "funded": funded})
+    out.sort(key=lambda c: c["funded"], reverse=True)
+    return out
+
+
+def _peakxv() -> list[dict]:
+    """Peak XV Partners portfolio (peakxv.com/our-companies): one page per company, whose first non-social external link is the company website."""
+    base = "https://www.peakxv.com"
+    soup = BeautifulSoup(httpx.get(base + "/our-companies", headers=UA, timeout=40, follow_redirects=True).text, "html.parser")
+    slugs = list(dict.fromkeys(a["href"] for a in soup.select("a[href^='/companies/']")))
+    out = []
+    for href in slugs:
+        try:
+            page = BeautifulSoup(httpx.get(base + href, headers=UA, timeout=25, follow_redirects=True).text, "html.parser")
+        except Exception:
+            continue
+        site = next((a["href"] for a in page.select("a[href^=http]")
+                     if "peakxv" not in a["href"] and not SKIP_HOST.search(urlparse(a["href"]).netloc)), None)
+        if not site:
+            continue
+        host = urlparse(site).netloc.lower().removeprefix("www.")
+        h1 = page.select_one("h1")
+        name = (h1.get_text(" ", strip=True) if h1 else href.rsplit("/", 1)[-1].replace("-", " ").title())[:60]
+        out.append({"accel": "peak-xv", "name": name, "domain": _registrable(host)})
+        time.sleep(0.25)
+    return out
+
+
 def all_companies() -> list[dict]:
+    """Every portfolio, interleaved round-robin so each pass mixes early-stage companies (a16z Speedrun, newest a16z investments) with
+    established ones (Peak XV, older a16z portfolio, Seedcamp, Techstars...) instead of finishing one list before starting the next."""
+    lists = [_cached("a16z-speedrun", _speedrun), _cached("a16z", _a16z), _cached("peak-xv", _peakxv)]
+    lists += [portfolio(accel, url) for accel, url in ACCELS.items()]
     out, seen = [], set()
-    for accel, url in ACCELS.items():
-        for c in portfolio(accel, url):
-            if c["domain"] not in seen:
-                seen.add(c["domain"])
-                out.append(c)
+    for i in range(max((len(x) for x in lists), default=0)):
+        for lst in lists:
+            if i < len(lst) and lst[i]["domain"] not in seen:
+                seen.add(lst[i]["domain"])
+                out.append(lst[i])
     return out
 
 
@@ -84,9 +161,25 @@ def _homepage(domain: str) -> str:
     return ""
 
 
+def _careers_job(c, accel: str, name: str, domain: str, text: str) -> bool:
+    """Second channel: an application on the company's own careers page / hiring board, queued like any other ready job."""
+    jid = "accelcareers:" + domain
+    if c.execute("SELECT 1 FROM jobs WHERE id=?", (jid,)).fetchone():
+        return False
+    c.commit()
+    url, title, how = yc_careers.careers_for_domain(name, domain)
+    if not url:
+        return False
+    db.upsert(c, {"id": jid, "source": "accel_careers", "title": title, "company": name, "location": "see company", "url": url,
+                  "description": f"{text} [{accel} portfolio company]", "posted_at": None, "applicants": None})
+    c.execute("UPDATE jobs SET status='ready', notes=? WHERE id=?", (f"careers-page application ({how}); {accel} portfolio", jid))
+    c.commit()
+    return True
+
+
 def run(limit: int = 5) -> dict:
     c = db.conn()
-    out = {"looked_at": 0, "not_ai": 0, "no_founder": 0, "emails_sent": 0, "no_address": 0}
+    out = {"careers_queued": 0, "looked_at": 0, "not_ai": 0, "no_founder": 0, "emails_sent": 0, "no_address": 0}
     done = {r[0] for r in c.execute("SELECT id FROM jobs WHERE id LIKE 'accel:%'")}
     for comp in all_companies():
         if out["looked_at"] >= limit:
@@ -99,12 +192,14 @@ def run(limit: int = 5) -> dict:
         job = {"id": jid, "source": "accel", "title": "AI Engineer (open application)", "company": comp["name"], "location": "see company",
                "url": "https://" + comp["domain"], "description": f"{text} [{comp['accel']} portfolio company]", "posted_at": None, "applicants": None}
         db.upsert(c, job)
+        c.commit()  # never hold the database write lock across slow network calls (careers lookup, address probing)
         if len(AI_TERMS.findall(text)) < 3:
             out["not_ai"] += 1
             c.execute("UPDATE jobs SET status='skipped', reason='accelerator company is not AI-focused' WHERE id=?", (jid,))
             c.commit()
             continue
-        contacts = [x for x in outreach.find_contacts(comp["name"], comp["name"], comp["domain"], {**job, "notes": ""}, c) if x.get("first_name")][:2]
+        out["careers_queued"] += _careers_job(c, comp["accel"], comp["name"], comp["domain"], text)
+        contacts = [x for x in outreach.find_contacts(comp["name"], comp["name"], comp["domain"], {**job, "notes": "", "_founders": comp.get("founders")}, c) if x.get("first_name")][:2]
         sent = []
         for ct in contacts:
             first, last = outreach._split(ct.get("name") or ct["first_name"])
@@ -140,5 +235,11 @@ def run(limit: int = 5) -> dict:
             c.execute("UPDATE jobs SET status='needs_input', notes=? WHERE id=?", (f"{comp['accel']} company, AI-focused; " + ("no founders found on its site" if not contacts else "no verifiable address"), jid))
         c.commit()
         time.sleep(1)
+    for r in c.execute("SELECT id, company, description FROM jobs WHERE source='accel' AND status IN ('applied','needs_input') AND COALESCE(notes,'') NOT LIKE '%[careers checked]%' AND id NOT IN "
+                       "(SELECT 'accel:' || substr(id, 14) FROM jobs WHERE id LIKE 'accelcareers:%') LIMIT ?", (limit,)).fetchall():
+        dom = r["id"].removeprefix("accel:")
+        out["careers_queued"] += _careers_job(c, "accelerator", r["company"], dom, (r["description"] or "")[:3000])  # companies handled before careers pages existed
+        c.execute("UPDATE jobs SET notes=COALESCE(notes,'') || ' [careers checked]' WHERE id=? AND COALESCE(notes,'') NOT LIKE '%[careers checked]%'", (r["id"],))
+        c.commit()
     log.info("accelerator outreach: %s", out)
     return out

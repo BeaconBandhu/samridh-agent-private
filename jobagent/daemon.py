@@ -112,7 +112,10 @@ def _apply_ready():
             break
         if attempts >= APPLY_BATCH:  # one pass = at most this many applications; the next pass starts a few minutes later
             break
-        if j["source"] != "yc_careers" and not is_internship(j["title"]) and c.execute(f"SELECT COUNT(*) FROM jobs WHERE company=? AND status IN {DONE}", (j["company"],)).fetchone()[0]:
+        if not search_allowed():  # the window closed (or you paused searching) while this pass was running
+            log.info("search window closed: stopping this pass")
+            break
+        if j["source"] not in ("yc_careers", "accel_careers") and not is_internship(j["title"]) and c.execute(f"SELECT COUNT(*) FROM jobs WHERE company=? AND status IN {DONE}", (j["company"],)).fetchone()[0]:
             c.execute("UPDATE jobs SET status='skipped', notes='already applied to this company' WHERE id=?", (j["id"],))
             c.commit()
             continue
@@ -130,11 +133,14 @@ TRANSIENT = ("timeout", "err_", "connection", "429", "rate-limiting", "targetclo
 def requeue_failed(max_attempts: int = 3) -> int:
     c = db.conn()
     n = 0
+    from . import captchasolve
+    solver = captchasolve.enabled()  # with a solver key, "CAPTCHA at submit" jobs are retried (the solver handles the challenge)
     for r in c.execute("SELECT id, notes, COALESCE(attempts,0) a FROM jobs WHERE status='needs_input'").fetchall():
         t = (r["notes"] or "").lower()
-        if r["a"] >= max_attempts or any(k in t for k in ("captcha", "cloudflare", "unanswered required", "truthfully", "not confirmed")):
+        blocked = ("cloudflare", "unanswered required", "truthfully", "not confirmed") + (() if solver else ("captcha",))
+        if r["a"] >= max_attempts or any(k in t for k in blocked):
             continue
-        if any(k in t for k in TRANSIENT):
+        if any(k in t for k in TRANSIENT) or (solver and "captcha at submit" in t):
             c.execute("UPDATE jobs SET status='ready', attempts=COALESCE(attempts,0)+1, notes='auto-retry: '||substr(COALESCE(notes,''),1,120) WHERE id=?", (r["id"],))
             n += 1
     c.commit()
@@ -143,7 +149,30 @@ def requeue_failed(max_attempts: int = 3) -> int:
     return n
 
 
+PAUSE_FLAG = DATA / "pause_search.flag"
+
+
+def search_allowed() -> bool:
+    """Searching / applying / contact-finding run only inside SEARCH_WINDOW (e.g. 03:00-07:00, local time), and never while
+    data/pause_search.flag exists (the "do not disturb, not even tonight" switch). No SEARCH_WINDOW = always allowed."""
+    if PAUSE_FLAG.exists():
+        return False
+    w = env("SEARCH_WINDOW", "").strip()
+    if not w:
+        return True
+    try:
+        a, b = (x.strip() for x in w.split("-"))
+        from datetime import datetime
+        now = datetime.now().hour * 60 + datetime.now().minute
+        start, end = (int(a[:2]) * 60 + int(a[3:5])), (int(b[:2]) * 60 + int(b[3:5]))
+        return start <= now < end if start <= end else (now >= start or now < end)
+    except Exception:
+        return True
+
+
 def cycle():
+    if not search_allowed():
+        return
     requeue_failed()
     apply_ready()  # drain what's already queued first; a full hunt can take 30+ minutes
     try:  # a failed hunt must not skip applying and outreach
@@ -169,13 +198,16 @@ APPLY_BATCH = int(env("APPLY_BATCH", "10"))  # applications attempted per pass
 def _apply_loop():
     """Drain the ready queue every few minutes on its own thread (the hunt can take an hour when LinkedIn rate-limits it)."""
     time.sleep(60)
+    last = 0.0
     while True:
-        try:
-            requeue_failed()
-            apply_ready()
-        except Exception:
-            log.exception("apply loop failed")
-        time.sleep(APPLY_EVERY)
+        if search_allowed() and time.time() - last >= APPLY_EVERY:
+            try:
+                requeue_failed()
+                apply_ready()
+            except Exception:
+                log.exception("apply loop failed")
+            last = time.time()
+        time.sleep(60)
 
 
 MAIL_EVERY = int(env("MAIL_EVERY_MIN", "10")) * 60  # seconds between mail passes
@@ -186,15 +218,19 @@ def mail_step():
     if env("OUTREACH_ENABLED", "1") != "1":
         return
     with _MAIL_LOCK:
+        allowed = search_allowed()
         try:
             from . import outreach
-            log.info("outreach: %s", outreach.run_cycle())
+            if allowed:
+                log.info("outreach: %s", outreach.run_cycle())
             if outreach.smtp_ready():
                 log.info("outreach replies: %s", outreach.check_replies(db.conn()))
             from . import inbox
             log.info("inbox: %s", inbox.scan(14))
         except Exception:
             log.exception("outreach step failed")
+        if not allowed:
+            return
         try:
             from . import yc_outreach
             yc_outreach.run(int(env("APPLY_BATCH", "10")))
@@ -222,9 +258,12 @@ def run_forever():
     mode = "LIVE" if env("AUTO_SUBMIT", "0") == "1" else "DRY-RUN"
     log.info("daemon started, mode=%s, every %ds", mode, INTERVAL)
     print(f"Agent running in {mode} mode, every {INTERVAL // 60} min. Log: data/agent.log")
+    last = 0.0
     while True:
-        try:
-            cycle()
-        except Exception:
-            log.exception("cycle failed")  # never let one bad cycle kill the loop
-        time.sleep(INTERVAL)
+        if search_allowed() and time.time() - last >= INTERVAL:
+            try:
+                cycle()
+            except Exception:
+                log.exception("cycle failed")  # never let one bad cycle kill the loop
+            last = time.time()
+        time.sleep(60)

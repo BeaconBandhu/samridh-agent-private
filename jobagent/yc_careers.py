@@ -88,3 +88,17 @@ def careers_url(job: dict) -> tuple[str | None, str]:
                 return found, "careers page: the role"
         return hub, "careers page"
     return None, "no careers page found"
+
+
+def careers_for_domain(name: str, domain: str) -> tuple[str | None, str, str]:
+    """(url, role title, how) for an open application at a company known only by name + website (accelerator portfolios): its hiring board, else its careers page."""
+    label = domain.split(".")[0]
+    for slug in dict.fromkeys(resolve._slugs(name) + [label]):
+        posts = resolve._ats_postings(slug)
+        pick = _pick_open_role(posts) if posts else None
+        if pick:
+            return pick[1], pick[0][:80], f"{slug} board"
+    hub = _careers_hub(domain)
+    if hub:
+        return hub, "AI Engineer (open application)", "careers page"
+    return None, "", "no careers page found"
